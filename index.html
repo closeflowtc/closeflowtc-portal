@@ -1087,32 +1087,49 @@ function showForgotPasswordModal(prefillEmail=""){
       const{data:adminMatch}=await sb.from("admins").select("id,name").eq("email",email).maybeSingle();
       if(adminMatch)userType="admin";
     }
-    // Always show success (security best practice — don't reveal if email exists)
     const token=generateToken();
+    let sendFailed=false,failReason="";
     if(userType){
-      // Delete any existing unused tokens for this email
-      await sb.from("password_resets").delete().eq("email",email).eq("used",false);
-      // Insert new token
-      const expiresAt=new Date(Date.now()+3600000).toISOString(); // 1 hour
-      await sb.from("password_resets").insert({email,token,user_type:userType,used:false,expires_at:expiresAt});
-      // Send reset email
       const resetLink=`${window.location.origin}${window.location.pathname}?reset=${token}`;
+      // 1) Save the token — if this fails (e.g. password_resets table missing), the link won't validate later
       try{
-        await emailjs.send(EJS_SERVICE,"template_ajgunbg",{
-          to_email:email,
-          to_name:email,
-          notification_type:"🔑 Password Reset Request",
-          details:`We received a request to reset your CloseFlow TC portal password.\n\nClick the link below to set a new password. This link expires in 1 hour.\n\n${resetLink}\n\nIf you didn't request this, you can safely ignore this email.`,
-          property_address:"",
-          portal_link:resetLink,
-          timestamp:new Date().toLocaleString("en-US",{month:"short",day:"numeric",year:"numeric",hour:"numeric",minute:"2-digit",hour12:true}),
-        });
-      }catch(e){console.error("Reset email failed:",e);}
+        await sb.from("password_resets").delete().eq("email",email).eq("used",false);
+        const expiresAt=new Date(Date.now()+3600000).toISOString(); // 1 hour
+        const{error:insErr}=await sb.from("password_resets").insert({email,token,user_type:userType,used:false,expires_at:expiresAt});
+        if(insErr){sendFailed=true;failReason=`Couldn't save the reset token: ${insErr.message}`;console.error("Reset token insert failed:",insErr);}
+      }catch(dbErr){sendFailed=true;failReason=`Couldn't save the reset token: ${dbErr.message||dbErr}`;console.error("Reset token insert threw:",dbErr);}
+      // 2) Send the reset email — surface the real EmailJS error instead of hiding it
+      if(!sendFailed){
+        try{
+          await emailjs.send(EJS_SERVICE,"template_ajgunbg",{
+            to_email:email,
+            to_name:email,
+            notification_type:"🔑 Password Reset Request",
+            details:`We received a request to reset your CloseFlow TC portal password.\n\nClick the link below to set a new password. This link expires in 1 hour.\n\n${resetLink}\n\nIf you didn't request this, you can safely ignore this email.`,
+            property_address:"",
+            portal_link:resetLink,
+            timestamp:new Date().toLocaleString("en-US",{month:"short",day:"numeric",year:"numeric",hour:"numeric",minute:"2-digit",hour12:true}),
+          });
+        }catch(e){
+          sendFailed=true;
+          const detail=(e&&(e.text||e.message))?(e.text||e.message):(typeof e==="string"?e:JSON.stringify(e));
+          failReason=`Email service error: ${detail||"the email could not be sent"}`;
+          console.error("Reset email failed:",e);
+        }
+      }
     }
+    if(sendFailed){
+      // Real failure — tell the user plainly instead of faking success
+      statusEl.style.display="block";statusEl.style.background="#FFF5F5";statusEl.style.color="var(--danger)";
+      statusEl.textContent="We couldn't send the reset link. Please contact your coordinator at (330) 583-4443 or info@closeflowtc.com and we'll reset it for you.";
+      btn.textContent="Try Again";btn.disabled=false;btn.style.background="";
+      return;
+    }
+    // Success (or email genuinely not in our system — we don't reveal which, for security)
     statusEl.style.display="block";statusEl.style.background="#F0FFF4";statusEl.style.color="#276749";
-    statusEl.textContent="✅ If that email is in our system, a reset link is on its way. Check your inbox.";
+    statusEl.textContent="✅ If that email is in our system, a reset link is on its way. Check your inbox — and your spam or junk folder, just in case.";
     btn.textContent="Sent!";btn.style.background="var(--success)";
-    setTimeout(()=>overlay.remove(),4000);
+    setTimeout(()=>overlay.remove(),5000);
   });
 }
 
@@ -4748,22 +4765,38 @@ async function renderAdmin(selClientId=null,selFileId=null,tab="overview"){
     if(!email)return;
     btnLoad("admin-self-reset-btn",true,"Sending…");
     const token=generateToken();
-    await sb.from("password_resets").delete().eq("email",email).eq("used",false);
-    const expiresAt=new Date(Date.now()+3600000).toISOString();
-    await sb.from("password_resets").insert({email,token,user_type:"admin",used:false,expires_at:expiresAt});
     const resetLink=`${window.location.origin}${window.location.pathname}?reset=${token}`;
+    let sendFailed=false,failReason="";
     try{
-      await emailjs.send(EJS_SERVICE,"template_ajgunbg",{
-        to_email:email,to_name:currentAdmin?.name||email,
-        notification_type:"🔑 Password Reset Request",
-        details:`Click the link below to reset your CloseFlow TC admin password. This link expires in 1 hour.\n\n${resetLink}\n\nIf you didn't request this, you can ignore this email.`,
-        property_address:"",portal_link:resetLink,
-        timestamp:new Date().toLocaleString("en-US",{month:"short",day:"numeric",year:"numeric",hour:"numeric",minute:"2-digit",hour12:true}),
-      });
-    }catch(e){console.error("Admin reset email failed:",e);}
-    btnLoad("admin-self-reset-btn",false,"✓ Sent!","Send Reset Link to My Email");
+      await sb.from("password_resets").delete().eq("email",email).eq("used",false);
+      const expiresAt=new Date(Date.now()+3600000).toISOString();
+      const{error:insErr}=await sb.from("password_resets").insert({email,token,user_type:"admin",used:false,expires_at:expiresAt});
+      if(insErr){sendFailed=true;failReason=`Couldn't save the reset token: ${insErr.message}`;console.error("Admin reset token insert failed:",insErr);}
+    }catch(dbErr){sendFailed=true;failReason=`Couldn't save the reset token: ${dbErr.message||dbErr}`;console.error("Admin reset token insert threw:",dbErr);}
+    if(!sendFailed){
+      try{
+        await emailjs.send(EJS_SERVICE,"template_ajgunbg",{
+          to_email:email,to_name:currentAdmin?.name||email,
+          notification_type:"🔑 Password Reset Request",
+          details:`Click the link below to reset your CloseFlow TC admin password. This link expires in 1 hour.\n\n${resetLink}\n\nIf you didn't request this, you can ignore this email.`,
+          property_address:"",portal_link:resetLink,
+          timestamp:new Date().toLocaleString("en-US",{month:"short",day:"numeric",year:"numeric",hour:"numeric",minute:"2-digit",hour12:true}),
+        });
+      }catch(e){
+        sendFailed=true;
+        const detail=(e&&(e.text||e.message))?(e.text||e.message):(typeof e==="string"?e:JSON.stringify(e));
+        failReason=`Email service error: ${detail||"the email could not be sent"}`;
+        console.error("Admin reset email failed:",e);
+      }
+    }
     const statusEl=qs("#admin-reset-status");
-    if(statusEl){statusEl.style.display="block";statusEl.style.background="#F0FFF4";statusEl.style.color="#276749";statusEl.textContent=`✅ Reset link sent to ${email}. Check your inbox — it expires in 1 hour.`;}
+    if(sendFailed){
+      btnLoad("admin-self-reset-btn",false,null,"Send Reset Link to My Email");
+      if(statusEl){statusEl.style.display="block";statusEl.style.background="#FFF5F5";statusEl.style.color="var(--danger)";statusEl.textContent=`Couldn't send the reset link. ${failReason} — check the EmailJS dashboard (quota/template) or the browser console.`;}
+      return;
+    }
+    btnLoad("admin-self-reset-btn",false,"✓ Sent!","Send Reset Link to My Email");
+    if(statusEl){statusEl.style.display="block";statusEl.style.background="#F0FFF4";statusEl.style.color="#276749";statusEl.textContent=`✅ Reset link sent to ${email}. Check your inbox (and spam) — it expires in 1 hour.`;}
   });
   on("#post-incident-btn","click",()=>{
     qs("#post-incident-btn")?.setAttribute("data-active","true");
